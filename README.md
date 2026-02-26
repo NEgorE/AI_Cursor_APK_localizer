@@ -1,0 +1,1 @@
+# AI_Cursor_APK_localizer
