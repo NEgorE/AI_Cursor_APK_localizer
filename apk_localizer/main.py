@@ -34,6 +34,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Код целевого языка (по умолчанию RU).",
     )
     parser.add_argument(
+        "--no-translate",
+        action="store_true",
+        help="Не менять строки (просто пересобрать APK с фиксом манифеста/ресурсов).",
+    )
+    parser.add_argument(
         "--sign",
         action="store_true",
         help="Подписать итоговый APK с помощью apksigner.",
@@ -63,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    translator = create_translator(args.translator)
+    translator = None if args.no_translate else create_translator(args.translator)
 
     # Настройки подписи (если включена)
     sign = bool(args.sign)

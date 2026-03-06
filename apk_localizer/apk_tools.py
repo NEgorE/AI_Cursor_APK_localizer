@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Tuple
 from xml.etree import ElementTree as ET
+import re
 
 
 def _apktool_command() -> str:
@@ -127,7 +128,100 @@ def make_values_ru_dir(project_dir: Path) -> Path:
     return values_ru
 
 
+def fix_manifest_namespaces(project_dir: Path) -> None:
+    """
+    Пытается автоматически исправить ошибку "unbound prefix" в AndroidManifest.xml,
+    добавляя отсутствующие объявления xmlns:... для используемых префиксов.
+
+    Подход эвристический, но часто помогает собрать APK, который apktool декомпилирует
+    с некорректным манифестом.
+    """
+    manifest_path = project_dir / "AndroidManifest.xml"
+    if not manifest_path.exists():
+        return
+
+    text = manifest_path.read_text(encoding="utf-8", errors="ignore")
+
+    # Ищем root-тег <manifest ...>
+    m = re.search(r"<manifest\b[^>]*>", text, flags=re.DOTALL)
+    if not m:
+        return
+
+    manifest_tag = m.group(0)
+
+    # Уже объявленные префиксы
+    declared = set(re.findall(r"xmlns:(\w+)=", manifest_tag))
+
+    # Используемые префиксы в атрибутах по всему файлу.
+    # Важно: исключаем зарезервированные xml/xmlns.
+    used = set(re.findall(r"\b(\w+):\w+=\"[^\"]*\"", text))
+    used.discard("xmlns")
+    used.discard("xml")
+
+    # Стандартный android-префикс
+    if "android" not in declared:
+        manifest_tag = manifest_tag[:-1] + ' xmlns:android="http://schemas.android.com/apk/res/android">'
+        declared.add("android")
+
+    # Для всех прочих префиксов, которые используются, но не объявлены,
+    # добавляем декларацию с generic URI res-auto.
+    missing = [p for p in used if p not in declared]
+    if not missing:
+        # Нечего добавлять
+        new_manifest_tag = manifest_tag
+    else:
+        insert_pos = len(manifest_tag) - 1  # перед '>'
+        additions = "".join(
+            f' xmlns:{p}="http://schemas.android.com/apk/res-auto"' for p in missing
+        )
+        new_manifest_tag = manifest_tag[:insert_pos] + additions + manifest_tag[insert_pos:]
+
+    if new_manifest_tag != manifest_tag:
+        text = text[: m.start()] + new_manifest_tag + text[m.end() :]
+        manifest_path.write_text(text, encoding="utf-8")
+
+
+def fix_aapt2_incompatible_zero_flags(project_dir: Path) -> None:
+    """
+    Пытается автоматически чинить частые ошибки aapt2 вида:
+    - android:gravity="0x0" / android:layout_gravity="0x0"
+    - rowEdgeFlags="0x0"
+
+    В таких случаях aapt2 ожидает флаги/enum, а 0x0 после декомпиляции apktool
+    иногда становится недопустимым литералом. Безопасная эвристика: удалить
+    атрибут целиком (эквивалент "не задано").
+    """
+    res_dir = project_dir / "res"
+    if not res_dir.exists():
+        return
+
+    # Удаляем только конкретные атрибуты с точным значением 0x0.
+    # Поддерживаем одинарные/двойные кавычки и возможный namespace-префикс.
+    patterns = [
+        re.compile(r"""\s+android:gravity\s*=\s*(['"])0x0\1""", flags=re.IGNORECASE),
+        re.compile(r"""\s+android:layout_gravity\s*=\s*(['"])0x0\1""", flags=re.IGNORECASE),
+        re.compile(r"""\s+(?:\w+:)?rowEdgeFlags\s*=\s*(['"])0x0\1""", flags=re.IGNORECASE),
+    ]
+
+    for xml_path in res_dir.rglob("*.xml"):
+        try:
+            text = xml_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        new_text = text
+        for pat in patterns:
+            new_text = pat.sub("", new_text)
+
+        if new_text != text:
+            xml_path.write_text(new_text, encoding="utf-8")
+
+
 def localize_strings_xml(project_dir: Path, translator, target_lang: str = "RU") -> None:
+    # Режим без перевода: просто выходим.
+    if translator is None:
+        return
+
     _, tree = load_strings_xml(project_dir)
     root = tree.getroot()
 
@@ -181,6 +275,11 @@ def process_apk(
 
     tmp_dir = work_root / "apk_decoded"
     run_apktool_decode(apk, tmp_dir)
+
+    # Сначала пробуем поправить манифест (ошибка unbound prefix и т.п.).
+    fix_manifest_namespaces(tmp_dir)
+    # Затем — частые ошибки линковки ресурсов aapt2 после декомпиляции.
+    fix_aapt2_incompatible_zero_flags(tmp_dir)
 
     localize_strings_xml(tmp_dir, translator, target_lang=target_lang)
 
